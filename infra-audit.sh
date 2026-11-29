@@ -1316,3 +1316,108 @@ k8s_update_report() {
   echo "  kubectl rollout restart deployment/<name> -n <namespace>     (then: kubectl rollout status ...; undo: kubectl rollout undo ...)"
   return 0
 }
+
+sec_updates() {
+  hdr "MODE"
+  if [ "$APPLY" = 1 ]; then
+    echo "APPLY: pull newer images AND replace the running containers (old container + old image are kept; auto-rollback if unhealthy)."
+  else
+    echo "PULL-ONLY: newer images are pulled and the previous image is preserved under a 'rollback-*' tag."
+    echo "           Running containers are NOT touched. Re-run with --apply to also replace them."
+  fi
+  if [ "$DOCKER_OK" != 1 ]; then
+    hdr "DOCKER"; echo "Not available - $DOCKER_NOTE"
+    [ -n "$KC" ] && k8s_update_report
+    return 0
+  fi
+
+  local ids cid info name ref imgid project service workdir cfgs newid backup repo st free root
+  ids="$(T docker ps -q --no-trunc 2>/dev/null)"
+  if [ -z "$ids" ]; then echo; echo "No running Docker containers - nothing to check."; [ -n "$KC" ] && k8s_update_report; return 0; fi
+
+  root="$(docker info --format '{{.DockerRootDir}}' 2>/dev/null)"; [ -n "$root" ] || root="/var/lib/docker"
+  [ -d "$root" ] || root="/"
+  free="$(df -P --block-size=1G "$root" 2>/dev/null | awk 'NR==2{print $4+0}')"; [ -n "$free" ] || free=0
+  echo; echo "Free space on Docker root ($root): ${free} GB (pulls are skipped below ${MIN_FREE_GB} GB)"
+
+  declare -A PULL_ST PULL_ID
+  local updated=0 manual=0 failed=0 uptodate=0 skipped=0
+  local summary="$OUT/.upd_summary"; : > "$summary"
+  local rollback_notes="$OUT/.upd_rollback"; : > "$rollback_notes"
+
+  hdr "PER-CONTAINER RESULT"
+  for cid in $ids; do
+    info="$(docker inspect --format '{{.Name}}|{{.Config.Image}}|{{.Image}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "com.docker.compose.project.config_files"}}' "$cid" 2>/dev/null)"
+    IFS='|' read -r name ref imgid project service workdir cfgs <<< "$info"
+    name="${name#/}"
+    echo; echo "* $name   image: $ref   (running ${imgid:7:12})" | cut -c1-220
+
+    if [ -z "$ref" ]; then echo "    SKIPPED: cannot determine image reference."; skipped=$((skipped+1)); continue; fi
+    case "$ref" in
+      *@sha256:*) echo "    PINNED by digest -> intentionally not updated."; skipped=$((skipped+1)); printf '%s|%s|PINNED (digest)\n' "$name" "$ref" >> "$summary"; continue ;;
+    esac
+    if [[ "$ref" =~ ^(sha256:)?[0-9a-f]{12,64}$ ]]; then
+      echo "    SKIPPED: container was started from a bare image ID (no tag to update)."; skipped=$((skipped+1)); printf '%s|%s|NO TAG\n' "$name" "$ref" >> "$summary"; continue
+    fi
+    if [ "$(docker image inspect --format '{{len .RepoDigests}}' "$imgid" 2>/dev/null)" = "0" ]; then
+      echo "    SKIPPED: locally built image (never pulled from a registry) - update it through your build pipeline."; skipped=$((skipped+1)); printf '%s|%s|LOCAL BUILD\n' "$name" "$ref" >> "$summary"; continue
+    fi
+
+    if [ -z "${PULL_ST[$ref]+x}" ]; then
+      if [ "$free" -lt "$MIN_FREE_GB" ]; then
+        PULL_ST[$ref]="LOWDISK"
+      else
+        echo "    pulling $ref ..."
+        if CMD_TIMEOUT=900 T docker pull "$ref" > "$OUT/.pull_out" 2>&1; then
+          PULL_ST[$ref]="OK"; PULL_ID[$ref]="$(docker image inspect --format '{{.Id}}' "$ref" 2>/dev/null)"
+        else
+          PULL_ST[$ref]="FAIL:$(tail -1 "$OUT/.pull_out" | cut -c1-160)"
+        fi
+      fi
+    fi
+    st="${PULL_ST[$ref]}"
+    case "$st" in
+      LOWDISK) echo "    SKIPPED: only ${free} GB free (< ${MIN_FREE_GB} GB). Free space first."; failed=$((failed+1)); printf '%s|%s|SKIPPED low disk\n' "$name" "$ref" >> "$summary"; flag "WARN|Image update skipped for '$name': low disk space."; continue ;;
+      FAIL:*)  echo "    PULL FAILED: ${st#FAIL:}"; failed=$((failed+1)); printf '%s|%s|PULL FAILED\n' "$name" "$ref" >> "$summary"; flag "WARN|Could not pull '$ref' (registry unreachable or auth needed)."; continue ;;
+    esac
+    newid="${PULL_ID[$ref]}"
+    if [ -z "$newid" ]; then echo "    could not read pulled image id."; failed=$((failed+1)); continue; fi
+    if [ "$newid" = "$imgid" ]; then
+      echo "    UP TO DATE (registry has nothing newer for this tag)."; uptodate=$((uptodate+1)); printf '%s|%s|up to date\n' "$name" "$ref" >> "$summary"; continue
+    fi
+
+    repo="$(image_repo "$ref")"; backup="${repo}:rollback-${TS}-${imgid:7:12}"
+    if ! docker tag "$imgid" "$backup" >/dev/null 2>&1; then
+      echo "    NEW VERSION PULLED (${newid:7:12}) but the previous image could not be tagged for rollback -> NOT applying."
+      failed=$((failed+1)); printf '%s|%s|new pulled, rollback tag failed\n' "$name" "$ref" >> "$summary"; continue
+    fi
+    echo "    NEW VERSION AVAILABLE and PULLED: ${newid:7:12}"
+    echo "    previous image preserved as: $backup"
+    if [ "$APPLY" != 1 ]; then
+      updated=$((updated+1)); printf '%s|%s|new image pulled (container not restarted)\n' "$name" "$ref" >> "$summary"
+      flag "INFO|New image pulled for '$name' ($ref). Container NOT restarted (run with --apply to replace it)."
+      continue
+    fi
+    echo "    applying update ..."
+    local rc
+    if [ -n "$project" ] && [ -n "$service" ]; then
+      apply_compose "$name" "$ref" "$backup" "$project" "$service" "$workdir" "$cfgs"; rc=$?
+    else
+      swap_plain "$name" "$ref" "$imgid" "$backup"; rc=$?
+    fi
+    case "$rc" in
+      0) echo "    RESULT: UPDATED"; updated=$((updated+1)); printf '%s|%s|UPDATED\n' "$name" "$ref" >> "$summary"
+         flag "INFO|'$name' updated to the new image; previous version kept (see 06_image_updates.txt for rollback/cleanup)."
+         if [ -n "$project" ]; then
+           printf '%s\n  rollback : docker tag %s %s && (cd %s && docker compose -p %s up -d --no-deps --force-recreate %s)\n  cleanup  : docker rmi %s   (only after you confirm the new version is good)\n' "$name:" "$backup" "$ref" "$workdir" "$project" "$service" "$backup" >> "$rollback_notes"
+         else
+           printf '%s\n  rollback : docker stop %s && docker rename %s %s_new && docker rename %s_prev_%s %s && docker update --restart=%s %s && docker start %s\n  cleanup  : docker rm %s_prev_%s ; docker rmi %s   (only after you confirm the new version is good)\n' "$name:" "$name" "$name" "$name" "$name" "$TS" "$name" "$SWAP_RP" "$name" "$name" "$name" "$TS" "$backup" >> "$rollback_notes"
+         fi ;;
+      2) echo "    RESULT: MANUAL ACTION NEEDED - new image is pulled and the old one is preserved; container left running as-is."
+         manual=$((manual+1)); printf '%s|%s|MANUAL (new image pulled)\n' "$name" "$ref" >> "$summary"
+         flag "WARN|'$name' needs a MANUAL update (automatic replacement not safe for its configuration)." ;;
+      *) echo "    RESULT: UPDATE FAILED -> previous version restored."
+         failed=$((failed+1)); printf '%s|%s|FAILED, rolled back\n' "$name" "$ref" >> "$summary"
+         flag "WARN|Update of '$name' failed health check and was rolled back." ;;
+    esac
+  done
