@@ -1199,3 +1199,64 @@ def main():
         ipam = (d or {}).get("IPAMConfig") or {}
         if ipam.get("IPv4Address") or ipam.get("IPv6Address"):
             bad.append("static IP on network " + n)
+
+    if bad:
+        print("; ".join(bad))
+        sys.exit(3)
+    open(outp + ".args", "w").write(q(a))
+    open(outp + ".cmd", "w").write(q(cmd))
+    open(outp + ".nets", "w").write(q(extras))
+
+main()
+PYEOF
+}
+
+verify_healthy() {   # $1 container name; 0 = healthy/running steadily, 1 = not
+  local c="$1" tries=0 ok=0 st h
+  while [ "$tries" -lt 40 ]; do
+    tries=$((tries + 1)); sleep 3
+    st="$(docker inspect --format '{{.State.Status}}' "$c" 2>/dev/null)"
+    h="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$c" 2>/dev/null)"
+    [ "$st" = "running" ] || return 1
+    case "$h" in
+      healthy)   return 0 ;;
+      unhealthy) return 1 ;;
+      "")        ok=$((ok + 1)); [ "$ok" -ge 3 ] && return 0 ;;
+      *)         : ;;
+    esac
+  done
+  return 1
+}
+
+# Replace a plain `docker run` container. Returns 0 updated, 1 rolled back/untouched, 2 manual needed.
+swap_plain() {   # name ref oldid backup
+  local name="$1" ref="$2" oldid="$3" prev rp rc reason OPT=() CMDA=() NETS=() n
+  prev="${name}_prev_${TS}"
+  have python3 || { echo "    python3 is not installed -> cannot rebuild the run command safely. MANUAL."; return 2; }
+  docker inspect "$name" > "$OUT/.inspect.json" 2>/dev/null || { echo "    cannot inspect $name. MANUAL."; return 2; }
+  docker image inspect "$oldid" > "$OUT/.imginspect.json" 2>/dev/null || { echo "    cannot inspect old image. MANUAL."; return 2; }
+  write_reconstruct_py
+  reason="$(python3 "$OUT/.reconstruct.py" "$OUT/.inspect.json" "$OUT/.imginspect.json" "$OUT/.rec" 2>&1)"; rc=$?
+  if [ "$rc" -eq 3 ]; then echo "    unsupported settings ($reason) -> not safe to rebuild automatically. MANUAL."; return 2; fi
+  if [ "$rc" -ne 0 ]; then echo "    could not analyse container config ($reason). MANUAL."; return 2; fi
+  eval "OPT=($(cat "$OUT/.rec.args"))"; eval "CMDA=($(cat "$OUT/.rec.cmd"))"; eval "NETS=($(cat "$OUT/.rec.nets"))"
+  rp="$(docker inspect --format '{{.HostConfig.RestartPolicy.Name}}{{if .HostConfig.RestartPolicy.MaximumRetryCount}}:{{.HostConfig.RestartPolicy.MaximumRetryCount}}{{end}}' "$name" 2>/dev/null)"
+  [ -n "$rp" ] || rp="no"
+  SWAP_RP="$rp"
+
+  swap_rollback() {
+    echo "    ROLLING BACK to the previous container ..."
+    if docker inspect "$name" >/dev/null 2>&1; then
+      docker stop -t 20 "$name" >/dev/null 2>&1
+      docker update --restart=no "$name" >/dev/null 2>&1
+      docker rename "$name" "${name}_failed_${TS}" >/dev/null 2>&1
+    fi
+    docker rename "$prev" "$name" >/dev/null 2>&1
+    docker update --restart="$rp" "$name" >/dev/null 2>&1
+    if docker start "$name" >/dev/null 2>&1 && verify_healthy "$name"; then
+      echo "    rollback OK: old container '$name' is running again. Failed attempt kept as '${name}_failed_${TS}' for inspection."
+    else
+      echo "    !!! ROLLBACK COULD NOT CONFIRM HEALTH. Old container: '$prev' / '$name'. Failed new one: '${name}_failed_${TS}'. MANUAL ACTION REQUIRED NOW."
+      flag "CRIT|Update of '$name' failed AND rollback not confirmed healthy - act immediately (see 06_image_updates.txt)."
+    fi
+  }
