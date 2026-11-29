@@ -1421,3 +1421,15 @@ sec_updates() {
          flag "WARN|Update of '$name' failed health check and was rolled back." ;;
     esac
   done
+
+  hdr "SUMMARY OF STEP 7"
+  echo "up to date: $uptodate | new version pulled/updated: $updated | manual needed: $manual | failed/skipped(error): $failed | skipped(by design): $skipped"
+  echo; echo "CONTAINER | IMAGE | RESULT"; sed 's/|/ | /g' "$summary" | sed 's/^/  /'
+  if [ -s "$rollback_notes" ]; then
+    echo; echo "HOW TO ROLL BACK / CLEAN UP (nothing is removed automatically - a human decides):"; sed 's/^/  /' "$rollback_notes"
+  fi
+  echo; echo "Rollback images currently kept on this host:"
+  docker image ls --format '  {{.Repository}}:{{.Tag}}  ({{.Size}})' 2>/dev/null | grep 'rollback-' || echo "  (none)"
+  [ -n "$KC" ] && k8s_update_report
+  return 0
+}
