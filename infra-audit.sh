@@ -1085,3 +1085,71 @@ sec_health() {
   fi
   return 0
 }
+
+
+# ======================= SECTION 7: image updates ==========================
+image_repo() {   # strip the tag from an image reference (registry:port safe)
+  local last="${1##*/}"
+  case "$last" in *:*) printf '%s' "${1%:*}" ;; *) printf '%s' "$1" ;; esac
+}
+
+write_reconstruct_py() {
+cat > "$OUT/.reconstruct.py" <<'PYEOF'
+import json, shlex, sys
+
+def q(lst):
+    return " ".join(shlex.quote(str(x)) for x in lst)
+
+def main():
+    cpath, ipath, outp = sys.argv[1:4]
+    c = json.load(open(cpath))[0]
+    img = json.load(open(ipath))[0]
+    cfg = c.get("Config") or {}
+    hc = c.get("HostConfig") or {}
+    icfg = img.get("Config") or {}
+    ns = c.get("NetworkSettings") or {}
+    bad, a, cmd = [], [], []
+
+    img_env = set(icfg.get("Env") or [])
+    for e in cfg.get("Env") or []:
+        if e not in img_env:
+            a += ["-e", e]
+
+    ep, iep = cfg.get("Entrypoint") or [], icfg.get("Entrypoint") or []
+    cm, icm = cfg.get("Cmd") or [], icfg.get("Cmd") or []
+    if ep != iep:
+        a += ["--entrypoint", ep[0] if ep else ""]
+        cmd = list(ep[1:]) + list(cm)
+    elif cm != icm:
+        cmd = list(cm)
+
+    if cfg.get("User") and cfg.get("User") != icfg.get("User"):
+        a += ["-u", cfg["User"]]
+    if cfg.get("WorkingDir") and cfg.get("WorkingDir") != icfg.get("WorkingDir"):
+        a += ["-w", cfg["WorkingDir"]]
+    nm = hc.get("NetworkMode") or "default"
+    hn = cfg.get("Hostname") or ""
+    if hn and not c["Id"].startswith(hn) and nm != "host":
+        a += ["--hostname", hn]
+    if cfg.get("Tty"):
+        a.append("-t")
+    if cfg.get("OpenStdin"):
+        a.append("-i")
+    ilab = icfg.get("Labels") or {}
+    for k, v in (cfg.get("Labels") or {}).items():
+        if ilab.get(k) != v:
+            a += ["--label", "%s=%s" % (k, v)]
+    if (cfg.get("Healthcheck") or None) != (icfg.get("Healthcheck") or None):
+        bad.append("custom healthcheck")
+
+    handled = {"Binds", "PortBindings", "RestartPolicy", "NetworkMode", "Privileged", "CapAdd", "CapDrop",
+               "Memory", "NanoCpus", "ExtraHosts", "Dns", "ReadonlyRootfs", "LogConfig", "ShmSize",
+               "VolumesFrom", "Mounts", "Init"}
+    ignore = {"MaskedPaths", "ReadonlyPaths", "ConsoleSize", "CgroupnsMode", "Runtime", "IpcMode", "Cgroup",
+              "OomScoreAdj", "ContainerIDFile", "MemorySwappiness", "Annotations"}
+    for k, v in hc.items():
+        if k in handled or k in ignore:
+            continue
+        if v in (None, "", [], {}, 0, False):
+            continue
+        bad.append("HostConfig." + k)
