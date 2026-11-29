@@ -75,7 +75,6 @@ USAGE_EOF
 
 cleanup() { [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ] && rm -rf "$TMP_DIR"; }
 
-
 # --------------------------------------------------------------------------
 #  SSH helpers
 # --------------------------------------------------------------------------
@@ -744,8 +743,6 @@ sec_ports() {
   return 0
 }
 
-
-
 # ======================= SECTION 5: network / outbound =====================
 sec_network() {
   hdr "INTERFACES, ROUTES, DNS"
@@ -830,7 +827,6 @@ sec_network() {
   return 0
 }
 
-
 # ========================= SECTION 6: logins ===============================
 ssh_events() {
   local files
@@ -874,7 +870,6 @@ sec_logins() {
   else
     echo "[SKIPPED: 'last' not installed]"
   fi
-
 
   hdr "SUCCESSFUL SSH LOGINS FROM AUTH LOGS"
   local src; src="$(ssh_source)"
@@ -943,7 +938,6 @@ sec_logins() {
   echo; echo "NOTE: logins through AWS SSM Session Manager or the serial console have no source IP and are not counted above."
   return 0
 }
-
 
 # ======================= SECTION 8: connection health ======================
 tcp_probe() {   # host port count
@@ -1085,7 +1079,6 @@ sec_health() {
   fi
   return 0
 }
-
 
 # ======================= SECTION 7: image updates ==========================
 image_repo() {   # strip the tag from an image reference (registry:port safe)
@@ -1433,3 +1426,83 @@ sec_updates() {
   [ -n "$KC" ] && k8s_update_report
   return 0
 }
+
+# ============================ summary + driver =============================
+write_summary() {
+  {
+    echo "INFRASTRUCTURE AUDIT SUMMARY"
+    echo "============================"
+    echo "Host     : $(hostname 2>/dev/null)"
+    echo "Time     : $(date '+%F %T %Z')"
+    echo "Audited  : as $(id -un)$([ "$(id -u)" -ne 0 ] && echo ' (non-root: limited visibility)')"
+    echo "Docker   : $( [ "$DOCKER_OK" = 1 ] && echo yes || echo "no - $DOCKER_NOTE" )"
+    echo "K8s      : $( [ -n "$KC" ] && echo "yes - $KNOTE" || echo "no - $KNOTE" )"
+    echo "Step 7   : $( [ "$APPLY" = 1 ] && echo 'pull + replace containers (--apply)' || echo 'pull only (containers untouched)' )"
+    echo
+    echo "FINDINGS"
+    echo "--------"
+    local lvl m n=0
+    for lvl in CRIT WARN INFO; do
+      while IFS='|' read -r l m; do
+        [ "$l" = "$lvl" ] || continue; n=$((n+1)); printf '[%s] %s\n' "$lvl" "$m"
+      done < "$FLAGS"
+    done
+    [ "$n" -eq 0 ] && echo "No threshold was breached."
+    echo
+    echo "SECTION STATUS (every requirement must show OK)"
+    echo "-----------------------------------------------"
+    local f st
+    while IFS='|' read -r f st; do printf '  %-30s %s\n' "$f" "$st"; done < "$STATUS"
+    echo
+    echo "FILES"
+    echo "-----"
+    echo "  01_instance_resources.txt  CPU / RAM / storage, load, biggest directories"
+    echo "  02_images_pods_logs.txt    images, pods, logs: size, in use?, safe to delete? (advice only)"
+    echo "  03_ports_licenses.txt      port bindings (host/docker/k8s) and image licence info"
+    echo "  04_network_outbound.txt    interfaces, outbound calls (host + containers), inbound clients"
+    echo "  05_logins.txt              IPs that logged in (count + first/last seen), failed attempts"
+    echo "  06_image_updates.txt       newer images, what was pulled/replaced, rollback commands"
+    echo "  07_connection_health.txt   packet loss, retransmits, stuck/repeated connections, restart loops"
+  } > "$OUT/00_summary.txt"
+}
+
+SECNO=0
+run_section() {   # file title function
+  local file="$1" title="$2" fn="$3" rc
+  SECNO=$((SECNO + 1))
+  echo "[$SECNO/7] $title ..."
+  ( "$fn" ) > "$OUT/$file" 2>&1
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    printf '%s|FAILED (exit %s) - partial output kept\n' "$file" "$rc" >> "$STATUS"
+    flag "CRIT|Section '$title' crashed (exit $rc); see $file."
+  elif [ ! -s "$OUT/$file" ]; then
+    printf '%s|FAILED (empty output)\n' "$file" >> "$STATUS"
+    flag "CRIT|Section '$title' produced no output."
+  else
+    printf '%s|OK\n' "$file" >> "$STATUS"
+  fi
+}
+
+echo "Audit started $(date '+%F %T') on $(hostname) as $(id -un)"
+detect_tools
+echo "  docker: $([ "$DOCKER_OK" = 1 ] && echo yes || echo no) | kubernetes: $([ -n "$KC" ] && echo yes || echo no) | crictl: $([ -n "$CRI" ] && echo yes || echo no)"
+
+run_section 01_instance_resources.txt "Instance CPU / RAM / storage"            sec_resources
+run_section 02_images_pods_logs.txt   "Images / pods / logs: usage and safety"  sec_containers
+run_section 03_ports_licenses.txt     "Port bindings and licences"              sec_ports
+run_section 04_network_outbound.txt   "Network and outbound calls"              sec_network
+run_section 05_logins.txt             "Logged-in IPs and timing"                sec_logins
+run_section 07_connection_health.txt  "Packet loss / repeated connections"      sec_health
+run_section 06_image_updates.txt      "Image updates (pull, keep previous)"     sec_updates
+
+write_summary
+rm -f "$OUT"/.[a-zA-Z_]* 2>/dev/null
+chmod -R u+rwX,go+rX "$OUT" 2>/dev/null
+[ -n "${SUDO_USER:-}" ] && chown -R "$SUDO_USER" "$OUT" 2>/dev/null
+echo "Audit finished $(date '+%F %T')"
+exit 0
+__REMOTE_PAYLOAD__
+}
+
+main "$@"
