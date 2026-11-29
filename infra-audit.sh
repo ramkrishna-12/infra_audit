@@ -1302,3 +1302,17 @@ apply_compose() {   # name ref backup project service workdir cfgfiles
   else echo "    !!! rollback could not be confirmed. MANUAL ACTION REQUIRED (old image: $backup)."; flag "CRIT|Compose service '$service' update failed and rollback not confirmed - act immediately."; fi
   return 1
 }
+
+k8s_update_report() {
+  hdr "KUBERNETES WORKLOADS (report only - this script never pulls or restarts cluster workloads)"
+  echo "A restart can cause an outage, and images are pulled by the nodes, not by this script."
+  L "workload images" "$KC get deploy,sts,ds -A -o custom-columns=KIND:.kind,NS:.metadata.namespace,NAME:.metadata.name,IMAGES:.spec.template.spec.containers[*].image"
+  echo
+  echo "Workloads using a MUTABLE tag (:latest or no tag) - these can silently change on restart:"
+  $KC get deploy,sts,ds -A --no-headers -o custom-columns=NS:.metadata.namespace,NAME:.metadata.name,IMAGES:.spec.template.spec.containers[*].image 2>/dev/null \
+    | awk '{ n=split($3,im,","); for(i=1;i<=n;i++){ t=im[i]; sub(/.*\//,"",t); if (t !~ /:/ || t ~ /:latest$/) printf "  %s/%s -> %s\n", $1,$2,im[i] } }' | sort -u | head -40
+  echo
+  echo "To roll out a newer image: update the tag in your manifest / Helm values / GitOps repo, or for mutable tags"
+  echo "  kubectl rollout restart deployment/<name> -n <namespace>     (then: kubectl rollout status ...; undo: kubectl rollout undo ...)"
+  return 0
+}
