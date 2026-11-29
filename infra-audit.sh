@@ -1153,3 +1153,49 @@ def main():
         if v in (None, "", [], {}, 0, False):
             continue
         bad.append("HostConfig." + k)
+
+    if hc.get("Privileged"): a.append("--privileged")
+    for x in hc.get("CapAdd") or []: a += ["--cap-add", x]
+    for x in hc.get("CapDrop") or []: a += ["--cap-drop", x]
+    if hc.get("Memory"): a += ["--memory", str(hc["Memory"])]
+    if hc.get("NanoCpus"): a += ["--cpus", str(hc["NanoCpus"] / 1e9)]
+    for x in hc.get("ExtraHosts") or []: a += ["--add-host", x]
+    for x in hc.get("Dns") or []: a += ["--dns", x]
+    if hc.get("ReadonlyRootfs"): a.append("--read-only")
+    if hc.get("Init"): a.append("--init")
+    shm = hc.get("ShmSize")
+    if shm and shm != 67108864: a += ["--shm-size", str(shm)]
+
+    rp = hc.get("RestartPolicy") or {}
+    if rp.get("Name") and rp["Name"] != "no":
+        spec = rp["Name"]
+        if rp.get("MaximumRetryCount"):
+            spec += ":%d" % rp["MaximumRetryCount"]
+        a += ["--restart", spec]
+
+    lc = hc.get("LogConfig") or {}
+    if lc.get("Type"):
+        a += ["--log-driver", lc["Type"]]
+        for k, v in (lc.get("Config") or {}).items():
+            a += ["--log-opt", "%s=%s" % (k, v)]
+
+    for cport, binds in (hc.get("PortBindings") or {}).items():
+        for b in binds or []:
+            hip, hp = b.get("HostIp") or "", b.get("HostPort") or ""
+            if ":" in hip: hip = "[%s]" % hip
+            if hip: spec = "%s:%s:%s" % (hip, hp, cport)
+            elif hp: spec = "%s:%s" % (hp, cport)
+            else: spec = cport
+            a += ["-p", spec]
+
+    nets = ns.get("Networks") or {}
+    primary = "bridge" if nm == "default" else nm
+    if nm not in ("default", "bridge"):
+        a += ["--network", nm]
+    extras = []
+    if nm not in ("host", "none") and not nm.startswith("container:"):
+        extras = [n for n in nets if n != primary]
+    for n, d in nets.items():
+        ipam = (d or {}).get("IPAMConfig") or {}
+        if ipam.get("IPv4Address") or ipam.get("IPv6Address"):
+            bad.append("static IP on network " + n)
