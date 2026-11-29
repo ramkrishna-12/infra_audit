@@ -1260,3 +1260,45 @@ swap_plain() {   # name ref oldid backup
       flag "CRIT|Update of '$name' failed AND rollback not confirmed healthy - act immediately (see 06_image_updates.txt)."
     fi
   }
+
+  echo "    stopping old container ..."
+  docker stop -t 30 "$name" >/dev/null 2>&1 || { echo "    could not stop '$name'; nothing changed."; return 1; }
+  docker rename "$name" "$prev" >/dev/null 2>&1 || { echo "    rename failed; restarting old."; docker start "$name" >/dev/null 2>&1; return 1; }
+  docker update --restart=no "$prev" >/dev/null 2>&1 || { echo "    could not disable restart on old container."; swap_rollback; return 1; }
+  echo "    creating new container from the updated image ..."
+  if ! docker create --name "$name" ${OPT[@]+"${OPT[@]}"} --volumes-from "$prev" "$ref" ${CMDA[@]+"${CMDA[@]}"} >/dev/null 2>"$OUT/.create_err"; then
+    echo "    docker create failed: $(tr '\n' ' ' < "$OUT/.create_err" | cut -c1-200)"; swap_rollback; return 1
+  fi
+  for n in ${NETS[@]+"${NETS[@]}"}; do
+    docker network connect "$n" "$name" >/dev/null 2>&1 || { echo "    could not attach network $n"; swap_rollback; return 1; }
+  done
+  docker start "$name" >/dev/null 2>&1 || { echo "    new container failed to start"; swap_rollback; return 1; }
+  echo "    waiting for the new container to be healthy (up to ~2 min) ..."
+  verify_healthy "$name" || { echo "    new container is NOT healthy"; swap_rollback; return 1; }
+  echo "    new container healthy. Old container kept STOPPED as '$prev' (restart policy disabled)."
+  return 0
+}
+
+apply_compose() {   # name ref backup project service workdir cfgfiles
+  local name="$1" ref="$2" backup="$3" project="$4" service="$5" workdir="$6" cfgfiles="$7" f cid files=()
+  docker compose version >/dev/null 2>&1 || { echo "    'docker compose' (v2) plugin missing. MANUAL."; return 2; }
+  [ -d "$workdir" ] || { echo "    compose directory '$workdir' not found on this host. MANUAL."; return 2; }
+  local cf=(); IFS=',' read -ra cf <<< "$cfgfiles"
+  for f in "${cf[@]}"; do [ -r "$f" ] || { echo "    compose file '$f' not readable. MANUAL."; return 2; }; files+=(-f "$f"); done
+  echo "    docker compose up -d --no-deps $service (in $workdir) ..."
+  if ! ( cd "$workdir" && docker compose -p "$project" "${files[@]}" up -d --no-deps --no-build --pull never "$service" ) >"$OUT/.compose_out" 2>&1; then
+    echo "    compose failed: $(tail -3 "$OUT/.compose_out" | tr '\n' ' ' | cut -c1-200)"
+  fi
+  cid="$(docker ps -q --filter "label=com.docker.compose.project=$project" --filter "label=com.docker.compose.service=$service" | head -1)"
+  if [ -n "$cid" ] && verify_healthy "$cid"; then
+    echo "    service '$service' healthy on the new image. (Compose removed the old container; the old IMAGE is kept as $backup.)"
+    return 0
+  fi
+  echo "    service unhealthy -> rolling back to $backup ..."
+  docker tag "$backup" "$ref" >/dev/null 2>&1
+  ( cd "$workdir" && docker compose -p "$project" "${files[@]}" up -d --no-deps --no-build --pull never --force-recreate "$service" ) >"$OUT/.compose_out" 2>&1
+  cid="$(docker ps -q --filter "label=com.docker.compose.project=$project" --filter "label=com.docker.compose.service=$service" | head -1)"
+  if [ -n "$cid" ] && verify_healthy "$cid"; then echo "    rollback OK (service runs the old image again)."
+  else echo "    !!! rollback could not be confirmed. MANUAL ACTION REQUIRED (old image: $backup)."; flag "CRIT|Compose service '$service' update failed and rollback not confirmed - act immediately."; fi
+  return 1
+}
