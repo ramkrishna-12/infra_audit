@@ -1,0 +1,92 @@
+# .github/workflows/server-audit.yml
+#
+# Runs infra_audit.sh against your server weekly (and on demand).
+# Commit infra_audit.sh at the repo root (or change the path below).
+#
+# REQUIRED repository/environment secrets:
+#   AUDIT_SSH_PEM         full contents of the .pem private key
+#   AUDIT_HOST            server IP or DNS name
+#   AUDIT_SSH_USER        e.g. ec2-user / ubuntu
+#   AUDIT_KNOWN_HOSTS     (recommended) output of: ssh-keyscan -t ed25519 <host>
+#                         pins the server's identity so a fake host is rejected
+#
+# REQUIRED environments (Settings > Environments):
+#   production-audit      no approval needed (read-only audit)
+#   production-apply      add "Required reviewers": a human must approve before
+#                         any container is replaced (--apply)
+
+name: Server audit
+
+on:
+  schedule:
+    - cron: "30 2 * * 1"          # Mondays 02:30 UTC
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "Also replace running containers with newer images (needs approval)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: server-audit
+  cancel-in-progress: false        # never kill a run that may be mid-update
+
+jobs:
+  audit:
+    # Use a self-hosted runner inside your VPC if the server's SSH port is not open to the internet.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: ${{ inputs.apply && 'production-apply' || 'production-audit' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare SSH key and known_hosts
+        env:
+          SSH_PEM: ${{ secrets.AUDIT_SSH_PEM }}
+          KNOWN_HOSTS: ${{ secrets.AUDIT_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s\n' "$SSH_PEM" > "$RUNNER_TEMP/server.pem"
+          mkdir -p ~/.ssh
+          if [ -n "$KNOWN_HOSTS" ]; then printf '%s\n' "$KNOWN_HOSTS" >> ~/.ssh/known_hosts
+          else echo "::warning::AUDIT_KNOWN_HOSTS not set - host identity is trusted on first use (less safe)"; fi
+
+      - name: Run audit
+        env:
+          HOST: ${{ secrets.AUDIT_HOST }}
+          SSH_USER: ${{ secrets.AUDIT_SSH_USER }}
+          APPLY: ${{ inputs.apply }}
+        run: |
+          chmod +x ./infra_audit.sh
+          args=()
+          [ "$APPLY" = "true" ] && args+=(--apply)
+          # Exit 3 = CRIT findings (job fails, reports still uploaded below)
+          ./infra_audit.sh "$HOST" -u "$SSH_USER" -k "$RUNNER_TEMP/server.pem" \
+              -o audit_reports --fail-on crit "${args[@]}"
+
+      - name: Show summary on the run page
+        if: always()
+        run: |
+          {
+            echo '## Server audit'
+            echo '```'
+            cat audit_reports/*/00_summary.txt 2>/dev/null || echo "No report produced (could not connect?)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-audit-${{ github.run_number }}
+          path: audit_reports/
+          retention-days: 14       # reports contain IPs and process names: keep short
+          if-no-files-found: warn
+
+      - name: Remove key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/server.pem"
