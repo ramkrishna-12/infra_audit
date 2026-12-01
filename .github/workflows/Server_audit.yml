@@ -13,7 +13,7 @@
 # REQUIRED environments (Settings > Environments):
 #   production-audit      no approval needed (read-only audit)
 #   production-apply      add "Required reviewers": a human must approve before
-#                         any container is replaced (--apply)
+#                         any container is replaced (--apply)     check the "Required reviewers" box and add yourself or a colleague
 
 name: Server audit
 
